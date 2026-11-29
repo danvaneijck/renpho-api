@@ -64,7 +64,7 @@ It comes from two sources:
 | `RenphoHealth/app/friend/friendsList` | `get_friends()` | `{"userId", "pageNum", "pageSize"}` | The friend endpoints come from a React Native bundle the app downloads at runtime, so they don't appear in the APK. Payloads follow [#14](https://github.com/danvaneijck/renpho-api/issues/14). |
 | `RenphoHealth/app/friend/measure/has` | `get_friend_measure_days()` | `{"rhFriendIds", "timeZone"}` | Needs the `timeZone` header. |
 | `RenphoHealth/app/friend/measure/model` | `get_friend_summary()` | `{"rhFriendId", "param"}` | |
-| `RenphoHealth/app/friend/measure/trendV2` | `get_friend_trend()` | `{"rhFriendId", "timeZone", "param", "sourceDataType", "timeType", "endTime"}` | Needs the `timeZone` header. Returns one point per day for one parameter. |
+| `RenphoHealth/app/friend/measure/trendV2` | `get_friend_trend()` | `{"rhFriendId", "timeZone", "param", "sourceDataType", "timeType", "endTime"}` | Needs the `timeZone` header. Returns one point per day for one parameter, a limited number of points per call (weight reached about 4 weeks back, body composition about 6 months). `endTime` pages back. `WEEK` and `MONTH` return the same points; `YEAR` returns one per month. |
 
 ### Experimental
 
