@@ -1095,12 +1095,18 @@ class RenphoClient:
     ) -> list[dict]:
         """Daily points for one parameter of *friend_id*.
 
+        One call returns a limited number of points rather than a fixed time
+        span, so a parameter measured every day (``weight``, ``bmi``) covers a
+        shorter span than one measured only on some days (``bodyfat`` and the
+        other body composition values). Move *end_time* back to page through
+        older data, or use :meth:`get_friend_measurements`, which does that.
+
         Args:
             friend_id: ``userId`` from :meth:`get_friends`.
             param: One of :data:`~renpho.constants.FRIEND_TREND_PARAMS`.
-            time_type: Window granularity, e.g. ``"WEEK"`` or ``"MONTH"``.
-            end_time: End of the window in unix seconds; ``0`` means now. Move
-                it back to page through older data.
+            time_type: ``"WEEK"`` and ``"MONTH"`` return the same daily points.
+                ``"YEAR"`` returns one point per month.
+            end_time: End of the window in unix seconds; ``0`` means now.
             time_zone: UTC offset in whole hours used to group points into
                 days. Defaults to this machine's offset.
 
@@ -1126,6 +1132,14 @@ class RenphoClient:
             return data["list"]
         return data if isinstance(data, list) else []
 
+    @staticmethod
+    def _trend_point_seconds(point: dict) -> float:
+        """A trend point's ``timeStamp`` in unix seconds (0 if missing)."""
+        ts = point.get("timeStamp")
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            return 0
+        return ts / 1000 if ts > 1e11 else ts  # tolerate milliseconds
+
     def get_friend_measurements(
         self,
         friend_id,
@@ -1134,39 +1148,109 @@ class RenphoClient:
         time_type: str = "MONTH",
         end_time: int = 0,
         time_zone: int | None = None,
+        since: int | None = None,
+        max_pages: int = 20,
     ) -> list[dict]:
         """One record per day for *friend_id*, merged across *params*.
 
-        Calls :meth:`get_friend_trend` once per parameter and merges the points
-        by day into ``{"day", "timeStamp", "weight", "bodyfat", ...}``. Body
-        composition values appear only on days the scale measured them. Zero and
-        missing values are dropped.
+        Merges :meth:`get_friend_trend` points by day into
+        ``{"day", "timeStamp", "weight", "bodyfat", ...}``. Body composition
+        values appear only on days the scale measured them. Zero and missing
+        values are dropped.
 
-        Limits of the friend endpoints: one value per day, no segmental or girth
-        data, and one call covers a limited window (move *end_time* back for
-        older data).
+        A ``trendV2`` call returns a limited number of points, so each
+        parameter reaches back a different distance: ``weight`` and ``bmi``
+        (measured every day) cover a few weeks while the body composition
+        values (measured on fewer days) can cover months. To keep the merged
+        days complete, parameters that stop short are paged back with
+        *end_time* until they reach the same oldest day as the rest, or *since*
+        when it is given. Any day that some parameter could not reach (for
+        example because *max_pages* ran out) is left out, so every returned
+        day carries every value the server has for it.
+
+        Args:
+            friend_id: ``userId`` from :meth:`get_friends`.
+            params: Parameters to fetch, by default all of
+                :data:`~renpho.constants.FRIEND_TREND_PARAMS`.
+            time_type: Passed to :meth:`get_friend_trend`.
+            end_time: Newest point to fetch, in unix seconds; ``0`` means now.
+            time_zone: UTC offset in whole hours used to group points into
+                days. Defaults to this machine's offset.
+            since: Oldest point to fetch, in unix seconds. Every parameter is
+                paged back this far. By default, the oldest point that any
+                parameter's first call returns.
+            max_pages: Maximum ``trendV2`` calls per parameter.
 
         Returns:
             List of daily records sorted newest first.
         """
         tz = self.local_utc_offset_hours() if time_zone is None else time_zone
-        days: dict = {}
-        for param in params:
+        at = self._trend_point_seconds
+
+        def fetch(param: str, end: int) -> list[dict]:
             points = self.get_friend_trend(
-                friend_id, param,
-                time_type=time_type, end_time=end_time, time_zone=tz,
+                friend_id, param, time_type=time_type, end_time=end, time_zone=tz,
             )
-            for point in points:
-                day = point.get("groupDay")
-                value = point.get("value")
-                if not day or not isinstance(value, (int, float)) or value <= 0:
-                    continue
+            return [
+                p for p in points
+                if p.get("groupDay")
+                and isinstance(p.get("value"), (int, float))
+                and p["value"] > 0
+            ]
+
+        # One call per parameter first: their spans decide how far to page.
+        series = {}
+        for param in params:
+            points = fetch(param, end_time)
+            series[param] = {"points": points, "pages": 1, "exhausted": not points}
+        reached = [min(s["points"], key=at) for s in series.values() if s["points"]]
+        if not reached:
+            return []
+        target = since if since is not None else at(min(reached, key=at))
+
+        # Page each parameter back until it reaches the target or runs out.
+        for param, s in series.items():
+            while not s["exhausted"] and s["pages"] < max_pages:
+                floor = at(min(s["points"], key=at))
+                if floor <= target:
+                    break
+                # Keep only strictly older points: if the server rounds
+                # endTime, the boundary day can come back again.
+                older = [p for p in fetch(param, int(floor) - 1) if at(p) < floor]
+                s["pages"] += 1
+                if older:
+                    s["points"].extend(older)
+                else:
+                    s["exhausted"] = True
+
+        # The newest oldest point among parameters that may have older data:
+        # anything before it would be missing that parameter's value.
+        open_ends = [
+            min(s["points"], key=at) for s in series.values()
+            if s["points"] and not s["exhausted"]
+        ]
+        edge = max(open_ends, key=at) if open_ends else None
+
+        def kept(record: dict) -> bool:
+            ts = at(record)
+            if since is not None and ts < since:
+                return False
+            if edge is None or ts >= at(edge):
+                return True
+            return record["day"] == edge.get("groupDay")
+
+        days: dict = {}
+        for param, s in series.items():
+            for point in s["points"]:
+                day = point["groupDay"]
                 record = days.setdefault(
                     day, {"day": day, "timeStamp": point.get("timeStamp")}
                 )
-                record[param] = value
+                record[param] = point["value"]
         return sorted(
-            days.values(), key=lambda r: r.get("timeStamp") or 0, reverse=True
+            (r for r in days.values() if kept(r)),
+            key=lambda r: r.get("timeStamp") or 0,
+            reverse=True,
         )
 
     # ----- tape measure (body girth) writes -----

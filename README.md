@@ -176,8 +176,13 @@ Limits of the friend endpoints:
 
 - One value per day (the last weigh-in that day).
 - Body composition values only on days the scale measured them.
-- One call covers a limited window. For older data, move `end_time` (unix
-  seconds) back.
+- One `trendV2` call returns a limited number of points, so `weight` and `bmi`
+  (measured daily) cover a few weeks while body composition values can cover
+  months. `get_friend_measurements()` pages the shorter ones back so every day
+  it returns is complete. Pass `since=` (unix seconds) to go further back, and
+  `max_pages=` (default 20 calls per parameter) to allow more calls.
+- `time_type="WEEK"` and `"MONTH"` return the same daily points. `"YEAR"`
+  returns one point per month.
 - No segmental or girth data.
 - Days are grouped by a whole-hour UTC offset, by default this machine's
   (`time_zone=` to override).

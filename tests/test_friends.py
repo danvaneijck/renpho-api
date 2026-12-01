@@ -152,6 +152,129 @@ class TestGetFriendMeasurements:
         assert [c.args[1] for c in trend.call_args_list] == list(FRIEND_TREND_PARAMS)
 
 
+DAY = 86400
+NOW = 1_800_000_000
+
+
+def _history(days, every=1, value=80.0, unit=1):
+    """Daily points for the last *days* days, one every *every* days."""
+    return [
+        {"groupDay": f"d{n:03d}", "timeStamp": (NOW - n * DAY) * unit, "value": value}
+        for n in range(0, days, every)
+    ]
+
+
+class FakeTrend:
+    """trendV2 as reported in #14: the *cap* newest points up to endTime.
+
+    The cap applies per call whatever the span, so a parameter measured every
+    day reaches back less far than one measured on some days only.
+    """
+
+    def __init__(self, history, cap=5, unit=1):
+        self.history = history
+        self.cap = cap
+        self.unit = unit
+        self.calls = []
+
+    def __call__(self, friend_id, param, *, time_type, end_time, time_zone):
+        self.calls.append((param, end_time))
+        limit = end_time * self.unit if end_time else float("inf")
+        points = [p for p in self.history.get(param, []) if p["timeStamp"] <= limit]
+        return sorted(points, key=lambda p: p["timeStamp"], reverse=True)[: self.cap]
+
+
+class TestFriendMeasurementsPaging:
+    """trendV2 windows differ per parameter (#14), so short ones get paged."""
+
+    def _run(self, fake, **kwargs):
+        client = _client()
+        with patch.object(client, "get_friend_trend", side_effect=fake):
+            return client.get_friend_measurements(
+                "7", params=tuple(fake.history), time_zone=0, **kwargs
+            )
+
+    def test_pages_weight_back_to_the_oldest_body_composition_day(self):
+        # weight daily, bodyfat every 4th day: one call each reaches day 4
+        # and day 16 respectively.
+        fake = FakeTrend({"weight": _history(60), "bodyfat": _history(60, every=4, value=20.0)})
+        records = self._run(fake)
+        assert [r["day"] for r in records] == [f"d{n:03d}" for n in range(17)]
+        assert all("weight" in r for r in records)
+        assert [r["day"] for r in records if "bodyfat" in r] == [
+            f"d{n:03d}" for n in range(0, 17, 4)
+        ]
+        # weight: first call plus pages ending before d004, d009, d014.
+        assert [c for c in fake.calls if c[0] == "weight"] == [
+            ("weight", 0),
+            ("weight", NOW - 4 * DAY - 1),
+            ("weight", NOW - 9 * DAY - 1),
+            ("weight", NOW - 14 * DAY - 1),
+        ]
+        assert [c for c in fake.calls if c[0] == "bodyfat"] == [("bodyfat", 0)]
+
+    def test_since_pages_every_param_back_that_far(self):
+        fake = FakeTrend({"weight": _history(60), "bodyfat": _history(60, every=4, value=20.0)})
+        records = self._run(fake, since=NOW - 30 * DAY)
+        assert [r["day"] for r in records] == [f"d{n:03d}" for n in range(31)]
+        assert [r["day"] for r in records if "bodyfat" in r] == [
+            f"d{n:03d}" for n in range(0, 31, 4)
+        ]
+
+    def test_max_pages_trims_to_the_days_every_param_covers(self):
+        fake = FakeTrend({"weight": _history(60), "bodyfat": _history(60, every=4, value=20.0)})
+        records = self._run(fake, max_pages=2)
+        # weight reached d009 in two calls; older bodyfat days are dropped.
+        assert [r["day"] for r in records] == [f"d{n:03d}" for n in range(10)]
+        assert all("weight" in r for r in records)
+
+    def test_keeps_older_days_when_a_param_has_no_older_data(self):
+        # weight only exists for 3 days; bodyfat goes back further.
+        fake = FakeTrend({"weight": _history(3), "bodyfat": _history(60, every=4, value=20.0)})
+        records = self._run(fake)
+        assert [r["day"] for r in records] == ["d000", "d001", "d002", "d004", "d008", "d012", "d016"]
+        assert [r["day"] for r in records if "weight" in r] == ["d000", "d001", "d002"]
+
+    def test_stops_when_the_server_ignores_end_time(self):
+        trends = {"weight": _history(5), "bodyfat": _history(20, every=4, value=20.0)}
+        client = _client()
+        with patch.object(
+            client, "get_friend_trend", side_effect=lambda fid, p, **kw: trends[p]
+        ) as trend:
+            records = client.get_friend_measurements("7", params=tuple(trends), time_zone=0)
+        assert trend.call_count == 3  # one extra weight call, then it gives up
+        # Same as before paging existed: weight d000-d004 plus older bodyfat.
+        assert [r["day"] for r in records] == [
+            "d000", "d001", "d002", "d003", "d004", "d008", "d012", "d016",
+        ]
+
+    def test_boundary_day_repeated_by_the_server_does_not_loop(self):
+        fake = FakeTrend({"weight": _history(60), "bodyfat": _history(60, every=4, value=20.0)})
+
+        def rounding(friend_id, param, *, time_type, end_time, time_zone):
+            # Round endTime up to the next whole day, as a server might.
+            end = end_time + DAY if end_time else 0
+            return fake(friend_id, param, time_type=time_type, end_time=end, time_zone=time_zone)
+
+        client = _client()
+        with patch.object(client, "get_friend_trend", side_effect=rounding):
+            records = client.get_friend_measurements(
+                "7", params=("weight", "bodyfat"), time_zone=0
+            )
+        assert [r["day"] for r in records] == [f"d{n:03d}" for n in range(17)]
+        assert all("weight" in r for r in records)
+
+    def test_millisecond_timestamps_are_paged_in_seconds(self):
+        history = {
+            "weight": _history(60, unit=1000),
+            "bodyfat": _history(60, every=4, value=20.0, unit=1000),
+        }
+        fake = FakeTrend(history, unit=1000)
+        records = self._run(fake)
+        assert len(records) == 17
+        assert ("weight", NOW - 4 * DAY - 1) in fake.calls
+
+
 class TestCliFriendMode:
     def test_writes_friend_daily_files_and_skips_device_discovery(self, tmp_path, monkeypatch):
         monkeypatch.setenv("RENPHO_EMAIL", "a@b.com")
